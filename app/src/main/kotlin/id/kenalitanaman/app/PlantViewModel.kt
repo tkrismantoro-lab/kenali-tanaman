@@ -8,6 +8,8 @@ import androidx.lifecycle.viewModelScope
 import id.kenalitanaman.core.PlantIdentificationException
 import id.kenalitanaman.core.PlantIdentifier
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -57,16 +59,19 @@ class PlantViewModel(app: Application) : AndroidViewModel(app) {
         if (_state.value.screen == Screen.Analyzing) return
         _state.update { it.copy(screen = Screen.Analyzing, error = null) }
 
-        viewModelScope.launch {
+        job = viewModelScope.launch {
             try {
                 val entry = withContext(Dispatchers.IO) {
                     val bitmap = ImageUtils.loadScaled(getApplication(), photo)
                     val jpeg = ImageUtils.toJpeg(bitmap)
                     val result = PlantIdentifier(apiKey).identify(jpeg)
+                    ensureActive() // dibatalkan pengguna: jangan simpan
                     val thumb = ImageUtils.toJpeg(ImageUtils.thumbnail(bitmap), quality = 80)
                     store.save(jpeg, thumb, result.rawJson, result.info)
                 }
                 _state.update { it.copy(screen = Screen.Result(entry), history = listOf(entry) + it.history) }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: PlantIdentificationException) {
                 fail(e.message ?: "Identifikasi gagal.")
             } catch (e: java.io.IOException) {
@@ -75,6 +80,14 @@ class PlantViewModel(app: Application) : AndroidViewModel(app) {
                 fail("Terjadi kesalahan: ${e.message ?: e.javaClass.simpleName}")
             }
         }
+    }
+
+    private var job: Job? = null
+
+    /** Pengguna berhenti menunggu; hasil yang datang belakangan diabaikan. */
+    fun cancelAnalysis() {
+        job?.cancel()
+        _state.update { it.copy(screen = Screen.Home) }
     }
 
     fun open(entry: HistoryEntry) = _state.update { it.copy(screen = Screen.Result(entry)) }

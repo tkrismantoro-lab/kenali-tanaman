@@ -78,7 +78,7 @@ class PlantIdentifierTest {
             assertEquals("Lidah Mertua", result.info.commonName)
             val sent = server.takeRequest()
             assertEquals("kunci-uji", sent.getHeader("x-goog-api-key"))
-            assertEquals("/v1beta/models/gemini-3.6-flash:generateContent", sent.path)
+            assertEquals("/v1beta/models/gemini-3.5-flash-lite:generateContent", sent.path)
         }
     }
 
@@ -91,7 +91,7 @@ class PlantIdentifierTest {
 
             assertTrue(result.info.isPlant)
             server.takeRequest()
-            assertEquals("/v1beta/models/gemini-3.5-flash-lite:generateContent", server.takeRequest().path)
+            assertEquals("/v1beta/models/gemini-3.6-flash:generateContent", server.takeRequest().path)
         }
     }
 
@@ -138,7 +138,34 @@ class PlantIdentifierTest {
 
             assertTrue(result.info.isPlant)
             server.takeRequest()
-            assertEquals("/v1beta/models/gemini-3.5-flash-lite:generateContent", server.takeRequest().path)
+            assertEquals("/v1beta/models/gemini-3.6-flash:generateContent", server.takeRequest().path)
+        }
+    }
+
+    @Test
+    fun reportsEachFailedAttempt() {
+        MockWebServer().use { server ->
+            repeat(3) { server.enqueue(MockResponse().setResponseCode(503).setBody("""{"error":{"status":"UNAVAILABLE"}}""")) }
+            val e = assertFailsWith<PlantIdentificationException> {
+                PlantIdentifier("k", baseUrl = server.url("/v1beta").toString()).identify(byteArrayOf(1))
+            }
+            val text = e.message!!
+            assertTrue(text.contains("3.5-flash-lite: HTTP 503 UNAVAILABLE"), text)
+            assertTrue(text.contains("3.6-flash: HTTP 503"), text)
+            assertTrue(text.contains("flash-lite-latest: HTTP 503"), text)
+        }
+    }
+
+    @Test
+    fun namesTheStageWhereACallHangs() {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setBody(geminiAnswer(sample)).setHeadersDelay(3, java.util.concurrent.TimeUnit.SECONDS))
+            val quick = okhttp3.OkHttpClient.Builder().callTimeout(1, java.util.concurrent.TimeUnit.SECONDS).build()
+            val e = assertFailsWith<PlantIdentificationException> {
+                PlantIdentifier("k", models = listOf("m"), baseUrl = server.url("/v1beta").toString(), http = quick)
+                    .identify(byteArrayOf(1))
+            }
+            assertTrue(e.message!!.contains("m: macet saat menunggu jawaban"), e.message)
         }
     }
 }

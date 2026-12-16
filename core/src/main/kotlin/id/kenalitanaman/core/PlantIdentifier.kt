@@ -5,6 +5,10 @@ import java.io.IOException
 import java.io.InterruptedIOException
 import java.util.Base64
 import java.util.concurrent.TimeUnit
+import java.net.InetSocketAddress
+import java.net.Proxy
+import okhttp3.Call
+import okhttp3.EventListener
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -27,6 +31,8 @@ class PlantIdentifier(
     private val models: List<String> = DEFAULT_MODELS,
     private val baseUrl: String = "https://generativelanguage.googleapis.com/v1beta",
     private val http: OkHttpClient = defaultHttpClient(),
+    /** Setelah sekian detik tidak ada model baru yang dicoba, supaya pengguna tidak menunggu lama. */
+    private val totalBudgetSeconds: Long = 40,
 ) {
     fun identify(jpegBytes: ByteArray): IdentificationResult {
         val base64 = Base64.getEncoder().encodeToString(jpegBytes)
@@ -41,13 +47,17 @@ class PlantIdentifier(
     private class ThinkingRejected : Exception()
 
     private fun identifyWith(body: String): IdentificationResult {
-
-        var lastError: PlantIdentificationException? = null
+        val started = System.nanoTime()
+        val attempts = mutableListOf<String>()
+        var lastError: ModelUnavailable? = null
         for (model in models) {
+            if (attempts.isNotEmpty() && secondsSince(started) >= totalBudgetSeconds) break
+            val t0 = System.nanoTime()
             val json = try {
                 call(model, body)
             } catch (e: ModelUnavailable) {
-                lastError = PlantIdentificationException(e.userMessage, e)
+                attempts += "${shortName(model)}: ${e.detail} (${secondsSince(t0)} dtk)"
+                lastError = e
                 continue
             }
             val info = try {
@@ -57,11 +67,28 @@ class PlantIdentifier(
             }
             return IdentificationResult(info, json)
         }
-        throw lastError ?: PlantIdentificationException("Layanan AI sedang sibuk. Coba lagi nanti.")
+        val headline = lastError?.userMessage ?: "Layanan AI sedang sibuk. Coba lagi nanti."
+        throw PlantIdentificationException(
+            headline + "\n\nRincian (untuk pengembang):\n" + attempts.joinToString("\n"),
+            lastError,
+        )
     }
 
     /** Model ini tidak bisa menjawab sekarang; coba model berikutnya. */
-    private class ModelUnavailable(val userMessage: String, cause: Throwable? = null) : Exception(userMessage, cause)
+    private class ModelUnavailable(val userMessage: String, val detail: String, cause: Throwable? = null) :
+        Exception(userMessage, cause)
+
+    /** Tahap terakhir yang dicapai sebuah panggilan, untuk rincian bila gagal. */
+    private class Phase : EventListener() {
+        @Volatile var name = "mencari server"
+        override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) {
+            name = "menyambung ke ${inetSocketAddress.address?.hostAddress ?: "server"}"
+        }
+        override fun secureConnectStart(call: Call) { name = "membuka koneksi aman" }
+        override fun requestBodyStart(call: Call) { name = "mengirim foto" }
+        override fun requestBodyEnd(call: Call, byteCount: Long) { name = "menunggu jawaban (${byteCount / 1024} KB terkirim)" }
+        override fun responseHeadersStart(call: Call) { name = "menerima jawaban" }
+    }
 
     private fun call(model: String, body: String): String {
         val request = Request.Builder()
@@ -70,12 +97,18 @@ class PlantIdentifier(
             .post(body.toRequestBody(JSON))
             .build()
 
+        val phase = Phase()
+        val client = http.newBuilder().eventListener(phase).build()
         val (code, text) = try {
-            http.newCall(request).execute().use { it.code to it.body?.string().orEmpty() }
+            client.newCall(request).execute().use { it.code to it.body?.string().orEmpty() }
         } catch (e: InterruptedIOException) {
-            throw ModelUnavailable("Layanan AI terlalu lama menjawab. Coba lagi.", e)
+            throw ModelUnavailable("Layanan AI terlalu lama menjawab. Coba lagi.", "macet saat ${phase.name}", e)
         } catch (e: IOException) {
-            throw PlantIdentificationException("Tidak dapat terhubung. Periksa koneksi internet Anda.", e)
+            throw ModelUnavailable(
+                "Tidak dapat terhubung ke Gemini. Periksa koneksi internet Anda.",
+                "gagal saat ${phase.name}: ${e.javaClass.simpleName} ${e.message.orEmpty().take(80)}",
+                e,
+            )
         }
 
         if (code !in 200..299) {
@@ -94,7 +127,7 @@ class PlantIdentifier(
                         "Kuota gratis Gemini sedang habis. Tunggu sebentar (atau besok) lalu coba lagi.",
                     )
                 code == 404 || code >= 500 ->
-                    throw ModelUnavailable("Layanan AI sedang sibuk. Coba lagi nanti.")
+                    throw ModelUnavailable("Layanan AI sedang sibuk. Coba lagi nanti.", "HTTP $code $status")
                 else ->
                     throw PlantIdentificationException("Layanan AI menolak permintaan (kode $code). Coba lagi nanti.")
             }
@@ -142,18 +175,25 @@ class PlantIdentifier(
     )
 
     companion object {
-        /** Cepat dan akurat untuk foto tanaman; dua model berikutnya jadi cadangan bila sibuk. */
-        val DEFAULT_MODELS = listOf("gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.8-flash")
+        /**
+         * Model ringan dulu: di uji Teman Kebun (30 Nov 2026) ia menjawab foto tanaman dalam sekitar
+         * 2 detik dengan hasil benar. Sisanya cadangan bila sibuk, macet, atau tidak tersedia.
+         */
+        val DEFAULT_MODELS = listOf("gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-flash-lite-latest")
+
+        private fun secondsSince(startNanos: Long): Long = (System.nanoTime() - startNanos) / 1_000_000_000
+
+        private fun shortName(model: String) = model.removePrefix("gemini-")
 
         private val mapper = ObjectMapper()
         private val JSON = "application/json; charset=utf-8".toMediaType()
 
         private fun defaultHttpClient() = OkHttpClient.Builder()
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(25, TimeUnit.SECONDS)
-            .writeTimeout(25, TimeUnit.SECONDS)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
             // Batas per model: bila macet, langsung pindah ke model cadangan.
-            .callTimeout(25, TimeUnit.SECONDS)
+            .callTimeout(20, TimeUnit.SECONDS)
             .build()
 
         /**

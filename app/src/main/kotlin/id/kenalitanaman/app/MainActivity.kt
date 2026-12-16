@@ -66,8 +66,8 @@ private fun App(viewModel: PlantViewModel) {
         )
 
         Screen.Analyzing -> {
-            BackHandler { /* tunggu sampai analisis selesai */ }
-            AnalyzingScreen()
+            BackHandler(onBack = viewModel::cancelAnalysis)
+            AnalyzingScreen(onCancel = viewModel::cancelAnalysis)
         }
 
         is Screen.Result -> {
