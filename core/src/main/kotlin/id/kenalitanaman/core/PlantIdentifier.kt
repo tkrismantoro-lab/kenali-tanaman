@@ -29,7 +29,18 @@ class PlantIdentifier(
     private val http: OkHttpClient = defaultHttpClient(),
 ) {
     fun identify(jpegBytes: ByteArray): IdentificationResult {
-        val body = mapper.writeValueAsString(buildRequest(Base64.getEncoder().encodeToString(jpegBytes)))
+        val base64 = Base64.getEncoder().encodeToString(jpegBytes)
+        return try {
+            identifyWith(mapper.writeValueAsString(buildRequest(base64, minimalThinking = true)))
+        } catch (e: ThinkingRejected) {
+            identifyWith(mapper.writeValueAsString(buildRequest(base64, minimalThinking = false)))
+        }
+    }
+
+    /** Server menolak pengaturan thinkingConfig; ulangi tanpa pengaturan itu. */
+    private class ThinkingRejected : Exception()
+
+    private fun identifyWith(body: String): IdentificationResult {
 
         var lastError: PlantIdentificationException? = null
         for (model in models) {
@@ -72,6 +83,8 @@ class PlantIdentifier(
             val status = error?.path("status")?.asText("").orEmpty()
             val message = error?.path("message")?.asText("").orEmpty()
             when {
+                code == 400 && message.contains("thinking", ignoreCase = true) ->
+                    throw ThinkingRejected()
                 code == 400 && (status == "INVALID_ARGUMENT" && message.contains("API key", ignoreCase = true)) ->
                     throw PlantIdentificationException("API key tidak valid. Periksa kembali di Pengaturan.")
                 code == 401 || code == 403 ->
@@ -106,7 +119,7 @@ class PlantIdentifier(
         return answer
     }
 
-    internal fun buildRequest(base64Jpeg: String): Map<String, Any> = mapOf(
+    internal fun buildRequest(base64Jpeg: String, minimalThinking: Boolean = true): Map<String, Any> = mapOf(
         "systemInstruction" to mapOf("parts" to listOf(mapOf("text" to SYSTEM_PROMPT))),
         "contents" to listOf(
             mapOf(
@@ -117,11 +130,15 @@ class PlantIdentifier(
                 ),
             ),
         ),
-        "generationConfig" to mapOf(
-            "responseMimeType" to "application/json",
-            "responseSchema" to toGeminiSchema(PlantSchema.root),
-            "maxOutputTokens" to 8192,
-        ),
+        "generationConfig" to buildMap {
+            put("responseMimeType", "application/json")
+            put("responseSchema", toGeminiSchema(PlantSchema.root))
+            put("maxOutputTokens", 8192)
+            // Tanpa ini Gemini "berpikir" dulu dan bisa butuh lebih dari satu menit. Dengan "minimal"
+            // jawaban foto tanaman keluar dalam beberapa detik dengan akurasi yang sama
+            // (pengalaman yang sama di Teman Kebun).
+            if (minimalThinking) put("thinkingConfig", mapOf("thinkingLevel" to "minimal"))
+        },
     )
 
     companion object {
@@ -133,9 +150,10 @@ class PlantIdentifier(
 
         private fun defaultHttpClient() = OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(45, TimeUnit.SECONDS)
-            .writeTimeout(45, TimeUnit.SECONDS)
-            .callTimeout(50, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
+            .writeTimeout(25, TimeUnit.SECONDS)
+            // Batas per model: bila macet, langsung pindah ke model cadangan.
+            .callTimeout(25, TimeUnit.SECONDS)
             .build()
 
         /**

@@ -9,7 +9,7 @@ import kotlin.math.max
 
 object ImageUtils {
     /** Sisi terpanjang foto yang dikirim ke AI; lebih besar dari ini tidak menambah akurasi. */
-    private const val MAX_UPLOAD_EDGE = 1568
+    private const val MAX_UPLOAD_EDGE = 1280
     private const val THUMBNAIL_EDGE = 320
 
     /** Memuat foto (orientasi EXIF sudah diterapkan) dan mengecilkannya bila perlu. */

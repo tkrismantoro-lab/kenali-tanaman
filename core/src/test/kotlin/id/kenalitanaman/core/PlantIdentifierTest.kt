@@ -53,6 +53,7 @@ class PlantIdentifierTest {
 
         val config = tree["generationConfig"]
         assertEquals("application/json", config["responseMimeType"].asText())
+        assertEquals("minimal", config["thinkingConfig"]["thinkingLevel"].asText())
         val schema = config["responseSchema"]
         assertEquals("OBJECT", schema["type"].asText())
         assertFalse(schema.has("additionalProperties"))
@@ -108,6 +109,36 @@ class PlantIdentifierTest {
             assertTrue(invalid.message!!.contains("API key tidak valid"))
             val quota = assertFailsWith<PlantIdentificationException> { identifier.identify(byteArrayOf(1)) }
             assertTrue(quota.message!!.contains("Kuota"))
+        }
+    }
+
+    @Test
+    fun retriesWithoutThinkingConfigWhenRejected() {
+        MockWebServer().use { server ->
+            server.enqueue(
+                MockResponse().setResponseCode(400)
+                    .setBody("""{"error":{"status":"INVALID_ARGUMENT","message":"Thinking level is not supported for this model."}}"""),
+            )
+            server.enqueue(MockResponse().setBody(geminiAnswer(sample)))
+            val result = PlantIdentifier("k", baseUrl = server.url("/v1beta").toString()).identify(byteArrayOf(1))
+
+            assertTrue(result.info.isPlant)
+            assertTrue(server.takeRequest().body.readUtf8().contains("thinkingConfig"))
+            assertFalse(server.takeRequest().body.readUtf8().contains("thinkingConfig"))
+        }
+    }
+
+    @Test
+    fun skipsToNextModelWhenOneHangs() {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setBody(geminiAnswer(sample)).setHeadersDelay(3, java.util.concurrent.TimeUnit.SECONDS))
+            server.enqueue(MockResponse().setBody(geminiAnswer(sample)))
+            val quick = okhttp3.OkHttpClient.Builder().callTimeout(1, java.util.concurrent.TimeUnit.SECONDS).build()
+            val result = PlantIdentifier("k", baseUrl = server.url("/v1beta").toString(), http = quick).identify(byteArrayOf(1))
+
+            assertTrue(result.info.isPlant)
+            server.takeRequest()
+            assertEquals("/v1beta/models/gemini-3.5-flash-lite:generateContent", server.takeRequest().path)
         }
     }
 }

@@ -258,7 +258,7 @@ fun AnalyzingScreen() {
         Spacer(Modifier.height(24.dp))
         Text("Menganalisis foto…", style = MaterialTheme.typography.titleMedium)
         Text(
-            "Biasanya butuh 10–30 detik.",
+            "Biasanya butuh 5–15 detik.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
