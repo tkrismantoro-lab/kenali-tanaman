@@ -1,22 +1,14 @@
 package id.kenalitanaman.core
 
-import com.anthropic.client.AnthropicClient
-import com.anthropic.client.okhttp.AnthropicOkHttpClient
-import com.anthropic.core.JsonValue
-import com.anthropic.errors.AnthropicIoException
-import com.anthropic.errors.AnthropicServiceException
-import com.anthropic.errors.PermissionDeniedException
-import com.anthropic.errors.RateLimitException
-import com.anthropic.errors.UnauthorizedException
-import com.anthropic.models.messages.Base64ImageSource
-import com.anthropic.models.messages.ContentBlockParam
-import com.anthropic.models.messages.ImageBlockParam
-import com.anthropic.models.messages.JsonOutputFormat
-import com.anthropic.models.messages.MessageCreateParams
-import com.anthropic.models.messages.OutputConfig
-import com.anthropic.models.messages.StopReason
-import com.anthropic.models.messages.TextBlockParam
+import com.fasterxml.jackson.databind.ObjectMapper
+import java.io.IOException
+import java.io.InterruptedIOException
 import java.util.Base64
+import java.util.concurrent.TimeUnit
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 
 /** Kesalahan identifikasi dengan pesan yang siap ditampilkan ke pengguna. */
 class PlantIdentificationException(message: String, cause: Throwable? = null) : Exception(message, cause)
@@ -25,88 +17,149 @@ class PlantIdentificationException(message: String, cause: Throwable? = null) : 
 data class IdentificationResult(val info: PlantInfo, val rawJson: String)
 
 /**
- * Mengirim foto tanaman ke Claude dan mengembalikan identifikasi beserta panduan perawatan.
- * Pemanggilan bersifat blocking; jalankan di thread latar belakang.
+ * Mengirim foto tanaman ke Gemini (Google AI Studio API) dan mengembalikan identifikasi beserta
+ * panduan perawatan. Pemanggilan bersifat blocking; jalankan di thread latar belakang.
+ *
+ * Bila model sibuk (HTTP 5xx), macet, atau tidak tersedia (404), model berikutnya di [models] dicoba.
  */
 class PlantIdentifier(
-    private val client: AnthropicClient,
-    private val model: String = DEFAULT_MODEL,
+    private val apiKey: String,
+    private val models: List<String> = DEFAULT_MODELS,
+    private val baseUrl: String = "https://generativelanguage.googleapis.com/v1beta",
+    private val http: OkHttpClient = defaultHttpClient(),
 ) {
-    constructor(apiKey: String, model: String = DEFAULT_MODEL) :
-        this(AnthropicOkHttpClient.builder().apiKey(apiKey).build(), model)
-
     fun identify(jpegBytes: ByteArray): IdentificationResult {
-        val params = buildParams(Base64.getEncoder().encodeToString(jpegBytes))
+        val body = mapper.writeValueAsString(buildRequest(Base64.getEncoder().encodeToString(jpegBytes)))
 
-        val response = try {
-            client.messages().create(params)
-        } catch (e: UnauthorizedException) {
-            throw PlantIdentificationException("API key tidak valid. Periksa kembali di Pengaturan.", e)
-        } catch (e: PermissionDeniedException) {
-            throw PlantIdentificationException("API key tidak memiliki izin untuk permintaan ini.", e)
-        } catch (e: RateLimitException) {
-            throw PlantIdentificationException("Terlalu banyak permintaan. Coba lagi sebentar lagi.", e)
-        } catch (e: AnthropicServiceException) {
-            throw PlantIdentificationException("Layanan AI bermasalah (kode ${e.statusCode()}). Coba lagi nanti.", e)
-        } catch (e: AnthropicIoException) {
+        var lastError: PlantIdentificationException? = null
+        for (model in models) {
+            val json = try {
+                call(model, body)
+            } catch (e: ModelUnavailable) {
+                lastError = PlantIdentificationException(e.userMessage, e)
+                continue
+            }
+            val info = try {
+                PlantInfo.fromJson(json)
+            } catch (e: Exception) {
+                throw PlantIdentificationException("Jawaban tidak dapat dibaca. Silakan coba lagi.", e)
+            }
+            return IdentificationResult(info, json)
+        }
+        throw lastError ?: PlantIdentificationException("Layanan AI sedang sibuk. Coba lagi nanti.")
+    }
+
+    /** Model ini tidak bisa menjawab sekarang; coba model berikutnya. */
+    private class ModelUnavailable(val userMessage: String, cause: Throwable? = null) : Exception(userMessage, cause)
+
+    private fun call(model: String, body: String): String {
+        val request = Request.Builder()
+            .url("$baseUrl/models/$model:generateContent")
+            .header("x-goog-api-key", apiKey)
+            .post(body.toRequestBody(JSON))
+            .build()
+
+        val (code, text) = try {
+            http.newCall(request).execute().use { it.code to it.body?.string().orEmpty() }
+        } catch (e: InterruptedIOException) {
+            throw ModelUnavailable("Layanan AI terlalu lama menjawab. Coba lagi.", e)
+        } catch (e: IOException) {
             throw PlantIdentificationException("Tidak dapat terhubung. Periksa koneksi internet Anda.", e)
         }
 
-        val stop = response.stopReason().orElse(null)
-        if (stop == StopReason.REFUSAL) {
+        if (code !in 200..299) {
+            val error = runCatching { mapper.readTree(text).path("error") }.getOrNull()
+            val status = error?.path("status")?.asText("").orEmpty()
+            val message = error?.path("message")?.asText("").orEmpty()
+            when {
+                code == 400 && (status == "INVALID_ARGUMENT" && message.contains("API key", ignoreCase = true)) ->
+                    throw PlantIdentificationException("API key tidak valid. Periksa kembali di Pengaturan.")
+                code == 401 || code == 403 ->
+                    throw PlantIdentificationException("API key tidak valid atau tidak punya izin. Periksa di Pengaturan.")
+                code == 429 ->
+                    throw PlantIdentificationException(
+                        "Kuota gratis Gemini sedang habis. Tunggu sebentar (atau besok) lalu coba lagi.",
+                    )
+                code == 404 || code >= 500 ->
+                    throw ModelUnavailable("Layanan AI sedang sibuk. Coba lagi nanti.")
+                else ->
+                    throw PlantIdentificationException("Layanan AI menolak permintaan (kode $code). Coba lagi nanti.")
+            }
+        }
+
+        val root = mapper.readTree(text)
+        if (root.path("promptFeedback").path("blockReason").asText("").isNotEmpty()) {
             throw PlantIdentificationException("Foto ini tidak dapat dianalisis. Coba foto lain.")
         }
-        if (stop == StopReason.MAX_TOKENS) {
-            throw PlantIdentificationException("Jawaban terpotong. Silakan coba lagi.")
+        val candidate = root.path("candidates").path(0)
+        val answer = candidate.path("content").path("parts")
+            .filterNot { it.path("thought").asBoolean(false) }
+            .joinToString("") { it.path("text").asText("") }
+        if (answer.isBlank()) {
+            when (candidate.path("finishReason").asText("")) {
+                "MAX_TOKENS" -> throw PlantIdentificationException("Jawaban terpotong. Silakan coba lagi.")
+                "SAFETY", "PROHIBITED_CONTENT", "OTHER" ->
+                    throw PlantIdentificationException("Foto ini tidak dapat dianalisis. Coba foto lain.")
+                else -> throw PlantIdentificationException("Tidak ada jawaban dari layanan AI. Silakan coba lagi.")
+            }
         }
-
-        val json = response.content().mapNotNull { it.text().orElse(null)?.text() }.joinToString("")
-        if (json.isBlank()) {
-            throw PlantIdentificationException("Tidak ada jawaban dari layanan AI. Silakan coba lagi.")
-        }
-        val info = try {
-            PlantInfo.fromJson(json)
-        } catch (e: Exception) {
-            throw PlantIdentificationException("Jawaban tidak dapat dibaca. Silakan coba lagi.", e)
-        }
-        return IdentificationResult(info, json)
+        return answer
     }
 
-    internal fun buildParams(base64Jpeg: String): MessageCreateParams {
-        val image = ImageBlockParam.builder()
-            .source(
-                Base64ImageSource.builder()
-                    .mediaType(Base64ImageSource.MediaType.IMAGE_JPEG)
-                    .data(base64Jpeg)
-                    .build(),
-            )
-            .build()
-
-        val schema = JsonOutputFormat.Schema.builder()
-            .additionalProperties(PlantSchema.root.mapValues { JsonValue.from(it.value) })
-            .build()
-
-        return MessageCreateParams.builder()
-            .model(model)
-            .maxTokens(16000L)
-            .system(SYSTEM_PROMPT)
-            .outputConfig(
-                OutputConfig.builder()
-                    .effort(OutputConfig.Effort.MEDIUM)
-                    .format(JsonOutputFormat.builder().schema(schema).build())
-                    .build(),
-            )
-            .addUserMessageOfContentBlockParams(
-                listOf(
-                    ContentBlockParam.ofImage(image),
-                    ContentBlockParam.ofText(TextBlockParam.builder().text(USER_PROMPT).build()),
+    internal fun buildRequest(base64Jpeg: String): Map<String, Any> = mapOf(
+        "systemInstruction" to mapOf("parts" to listOf(mapOf("text" to SYSTEM_PROMPT))),
+        "contents" to listOf(
+            mapOf(
+                "role" to "user",
+                "parts" to listOf(
+                    mapOf("inlineData" to mapOf("mimeType" to "image/jpeg", "data" to base64Jpeg)),
+                    mapOf("text" to USER_PROMPT),
                 ),
-            )
-            .build()
-    }
+            ),
+        ),
+        "generationConfig" to mapOf(
+            "responseMimeType" to "application/json",
+            "responseSchema" to toGeminiSchema(PlantSchema.root),
+            "maxOutputTokens" to 8192,
+        ),
+    )
 
     companion object {
-        const val DEFAULT_MODEL = "claude-opus-5-5"
+        /** Cepat dan akurat untuk foto tanaman; dua model berikutnya jadi cadangan bila sibuk. */
+        val DEFAULT_MODELS = listOf("gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.8-flash")
+
+        private val mapper = ObjectMapper()
+        private val JSON = "application/json; charset=utf-8".toMediaType()
+
+        private fun defaultHttpClient() = OkHttpClient.Builder()
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
+            .writeTimeout(45, TimeUnit.SECONDS)
+            .callTimeout(50, TimeUnit.SECONDS)
+            .build()
+
+        /**
+         * Gemini memakai subset OpenAPI: tipe ditulis huruf besar dan tidak mengenal
+         * additionalProperties. Urutan properti dipertahankan lewat propertyOrdering.
+         */
+        @Suppress("UNCHECKED_CAST")
+        internal fun toGeminiSchema(schema: Map<String, Any>): Map<String, Any> {
+            val out = linkedMapOf<String, Any>()
+            for ((key, value) in schema) {
+                when (key) {
+                    "additionalProperties" -> Unit
+                    "type" -> out[key] = (value as String).uppercase()
+                    "items" -> out[key] = toGeminiSchema(value as Map<String, Any>)
+                    "properties" -> {
+                        val props = value as Map<String, Map<String, Any>>
+                        out[key] = props.mapValuesTo(linkedMapOf()) { toGeminiSchema(it.value) }
+                        out["propertyOrdering"] = props.keys.toList()
+                    }
+                    else -> out[key] = value
+                }
+            }
+            return out
+        }
 
         private const val SYSTEM_PROMPT =
             "Kamu adalah ahli botani dan hortikultura yang membantu pengguna aplikasi pengenal tanaman " +

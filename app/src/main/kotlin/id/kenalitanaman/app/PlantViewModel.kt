@@ -51,7 +51,7 @@ class PlantViewModel(app: Application) : AndroidViewModel(app) {
     fun identify(photo: Uri) {
         val apiKey = _state.value.apiKey
         if (apiKey.isEmpty()) {
-            _state.update { it.copy(error = "Masukkan API key Anthropic di Pengaturan terlebih dahulu.") }
+            _state.update { it.copy(error = "Masukkan API key Gemini di Pengaturan terlebih dahulu.") }
             return
         }
         if (_state.value.screen == Screen.Analyzing) return
@@ -95,6 +95,6 @@ class PlantViewModel(app: Application) : AndroidViewModel(app) {
     private fun fail(message: String) = _state.update { it.copy(screen = Screen.Home, error = message) }
 
     private companion object {
-        const val KEY_API = "anthropic_api_key"
+        const val KEY_API = "gemini_api_key"
     }
 }

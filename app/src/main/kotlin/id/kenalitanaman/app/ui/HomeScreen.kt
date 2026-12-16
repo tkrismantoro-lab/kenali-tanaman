@@ -225,16 +225,16 @@ private fun SettingsDialog(currentKey: String, onSave: (String) -> Unit, onDismi
         text = {
             Column {
                 Text(
-                    "Aplikasi ini memakai Claude untuk mengenali tanaman. Buat API key di " +
-                        "console.anthropic.com lalu tempel di sini. Key hanya disimpan di perangkat ini.",
+                    "Aplikasi ini memakai Gemini dari Google untuk mengenali tanaman. Buat API key gratis di " +
+                        "aistudio.google.com/apikey lalu tempel di sini. Key hanya disimpan di perangkat ini.",
                     style = MaterialTheme.typography.bodyMedium,
                 )
                 Spacer(Modifier.height(12.dp))
                 OutlinedTextField(
                     value = key,
                     onValueChange = { key = it },
-                    label = { Text("API key Anthropic") },
-                    placeholder = { Text("sk-ant-...") },
+                    label = { Text("API key Gemini") },
+                    placeholder = { Text("AIza...") },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),

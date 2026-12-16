@@ -1,6 +1,10 @@
 package id.kenalitanaman.core
 
+import com.fasterxml.jackson.databind.ObjectMapper
 import kotlin.test.Test
+import kotlin.test.assertFailsWith
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
@@ -37,22 +41,73 @@ class PlantIdentifierTest {
     }
 
     @Test
-    fun buildsRequestWithImageAndSchema() {
-        val params = PlantIdentifier(apiKey = "test").buildParams("QUJD")
-        val body = com.anthropic.core.jsonMapper().writeValueAsString(params._body())
-        val tree = com.fasterxml.jackson.databind.ObjectMapper().readTree(body)
+    fun buildsGeminiRequestWithImageAndSchema() {
+        val request = PlantIdentifier(apiKey = "test").buildRequest("QUJD")
+        val tree = ObjectMapper().readTree(ObjectMapper().writeValueAsString(request))
 
-        assertEquals("claude-opus-5-5", tree["model"].asText())
-        val content = tree["messages"][0]["content"]
-        assertEquals("image", content[0]["type"].asText())
-        assertEquals("image/jpeg", content[0]["source"]["media_type"].asText())
-        assertEquals("QUJD", content[0]["source"]["data"].asText())
-        assertEquals("text", content[1]["type"].asText())
+        val parts = tree["contents"][0]["parts"]
+        assertEquals("image/jpeg", parts[0]["inlineData"]["mimeType"].asText())
+        assertEquals("QUJD", parts[0]["inlineData"]["data"].asText())
+        assertTrue(parts[1]["text"].asText().isNotBlank())
+        assertTrue(tree["systemInstruction"]["parts"][0]["text"].asText().isNotBlank())
 
-        val format = tree["output_config"]["format"]
-        assertEquals("json_schema", format["type"].asText())
-        assertEquals(false, format["schema"]["additionalProperties"].asBoolean())
-        assertEquals(14, format["schema"]["required"].size())
-        assertEquals(7, format["schema"]["properties"]["care"]["required"].size())
+        val config = tree["generationConfig"]
+        assertEquals("application/json", config["responseMimeType"].asText())
+        val schema = config["responseSchema"]
+        assertEquals("OBJECT", schema["type"].asText())
+        assertFalse(schema.has("additionalProperties"))
+        assertEquals(14, schema["required"].size())
+        assertEquals(14, schema["propertyOrdering"].size())
+        assertEquals("ARRAY", schema["properties"]["other_names"]["type"].asText())
+        assertEquals("STRING", schema["properties"]["other_names"]["items"]["type"].asText())
+        assertEquals(7, schema["properties"]["care"]["required"].size())
+        assertFalse(schema["properties"]["care"].has("additionalProperties"))
+    }
+
+    private fun geminiAnswer(text: String): String = ObjectMapper().writeValueAsString(
+        mapOf("candidates" to listOf(mapOf("content" to mapOf("parts" to listOf(mapOf("text" to text)))))),
+    )
+
+    @Test
+    fun sendsKeyAndParsesAnswer() {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setBody(geminiAnswer(sample)))
+            val result = PlantIdentifier("kunci-uji", baseUrl = server.url("/v1beta").toString()).identify(byteArrayOf(1, 2, 3))
+
+            assertEquals("Lidah Mertua", result.info.commonName)
+            val sent = server.takeRequest()
+            assertEquals("kunci-uji", sent.getHeader("x-goog-api-key"))
+            assertEquals("/v1beta/models/gemini-3.6-flash:generateContent", sent.path)
+        }
+    }
+
+    @Test
+    fun fallsBackToNextModelWhenBusy() {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setResponseCode(503).setBody("""{"error":{"status":"UNAVAILABLE"}}"""))
+            server.enqueue(MockResponse().setBody(geminiAnswer(sample)))
+            val result = PlantIdentifier("k", baseUrl = server.url("/v1beta").toString()).identify(byteArrayOf(1))
+
+            assertTrue(result.info.isPlant)
+            server.takeRequest()
+            assertEquals("/v1beta/models/gemini-3.5-flash-lite:generateContent", server.takeRequest().path)
+        }
+    }
+
+    @Test
+    fun explainsInvalidKeyAndQuota() {
+        MockWebServer().use { server ->
+            server.enqueue(
+                MockResponse().setResponseCode(400)
+                    .setBody("""{"error":{"status":"INVALID_ARGUMENT","message":"API key not valid. Please pass a valid API key."}}"""),
+            )
+            server.enqueue(MockResponse().setResponseCode(429).setBody("""{"error":{"status":"RESOURCE_EXHAUSTED"}}"""))
+            val identifier = PlantIdentifier("k", baseUrl = server.url("/v1beta").toString())
+
+            val invalid = assertFailsWith<PlantIdentificationException> { identifier.identify(byteArrayOf(1)) }
+            assertTrue(invalid.message!!.contains("API key tidak valid"))
+            val quota = assertFailsWith<PlantIdentificationException> { identifier.identify(byteArrayOf(1)) }
+            assertTrue(quota.message!!.contains("Kuota"))
+        }
     }
 }
